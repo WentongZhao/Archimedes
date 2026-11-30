@@ -24,7 +24,7 @@
     "codemod:theme": "node scripts/codemod-theme-colors.mjs",
     "test": "node scripts/run-tests.cjs --all && node scripts/check-theme-tokens.mjs",
     "rebuild:native": "electron-rebuild -f -w node-pty",
-    "postinstall": "npm run rebuild:native",
+    "postinstall": "node scripts/setup-native.cjs",
     "server:start": "node server/index.cjs",
     "server:test": "node --test server/*.test.cjs",
     "server:supabase": "node server/index-supabase.cjs",
@@ -32,7 +32,8 @@
     "prepare:desktop": "node scripts/electron-runtime.cjs --prepare",
     "check:desktop": "node scripts/electron-runtime.cjs --check",
     "test:core": "node scripts/run-tests.cjs --core",
-    "test:desktop": "node scripts/run-tests.cjs --desktop"
+    "test:desktop": "node scripts/run-tests.cjs --desktop",
+    "test:windows:desktop": "node scripts/smoke-windows.cjs"
   },
   "dependencies": {
     "@codemirror/lang-markdown": "^6.5.2",

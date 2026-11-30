@@ -1,0 +1,26 @@
+
+{"ok":true,"source":"D:\\code\\Archimedes-windows-validation","platform":"win32","images":5,"brokenImages":[],"rendered":true,"screenshot":"D:\\code\\Archimedes-windows-validation\\release\\windows-smoke.png"}
+node : D:\code\Archimedes-windows-validation\node_modules\node-pty\lib\conpty_console_list_agent.js:13
+所在位置 行:2 字符: 231
++ ... n.log 2>&1; node scripts/smoke-windows.cjs > smoke-current-main.log 2 ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (D:\code\Archime...ist_agent.js:13:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+var consoleProcessList = getConsoleProcessList(shellPid);
+                         ^
+
+Error: AttachConsole failed
+    at Object.<anonymous> (D:\code\Archimedes-windows-validation\node_modules\node-pty\lib\conpty_console_list_agent.js
+:13:26)
+    at Module._compile (node:internal/modules/cjs/loader:1879:14)
+    at Module._extensions..js (node:internal/modules/cjs/loader:2012:10)
+    at Module.load (node:internal/modules/cjs/loader:1601:32)
+    at Module._load (node:internal/modules/cjs/loader:1403:12)
+    at c._load (node:electron/js2c/node_init:2:18068)
+    at wrapModuleLoad (node:internal/modules/cjs/loader:262:19)
+    at Module.executeUserEntryPoint [as runMain] (node:internal/modules/run_main:169:5)
+    at node:internal/main/run_main_module:33:47
+
+Node.js v24.18.1
+Windows smoke did not complete successfully.

@@ -1,0 +1,1 @@
+Windows terminal spawn verified in Electron; no source rebuild needed.
