@@ -6,7 +6,7 @@ node : D:\code\Archimedes-windows-validation\node_modules\node-pty\lib\conpty_co
 +                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
     + CategoryInfo          : NotSpecified: (D:\code\Archime...ist_agent.js:13:String) [], RemoteException
     + FullyQualifiedErrorId : NativeCommandError
- 
+
 var consoleProcessList = getConsoleProcessList(shellPid);
                          ^
 
