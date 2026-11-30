@@ -114,4 +114,10 @@ app.on("browser-window-created", (_event, win) => {
     }
   });
 });
-require(path.join(source, "electron/main.cjs"));
+try {
+  require(path.join(source, "electron/main.cjs"));
+} catch (error) {
+  console.error(error);
+  clearTimeout(timeout);
+  app.exit(1);
+}
