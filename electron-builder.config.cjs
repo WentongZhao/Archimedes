@@ -6,11 +6,13 @@ module.exports = {
   directories: { output: "release", buildResources: "electron/assets" },
   asar: true,
   beforePack: "./scripts/prepare-latex-engine.cjs",
+  afterPack: "./scripts/verify-package.cjs",
   npmRebuild: true,
   files: [
     "dist/**/*", "electron/**/*", "shared/**/*", "server/**/*", "scripts/**/*", "package.json",
     "!electron/**/*.test.cjs", "!electron/figure-forge-upstream-*.mjs", "!server/**/*.test.cjs",
     "!**/.env", "!**/.env.*", "!**/*.log",
+    "!**/__pycache__/**/*", "!**/*.pyc",
   ],
   asarUnpack: ["node_modules/**/*.node", "node_modules/node-pty/**/*", "node_modules/@napi-rs/**/*"],
   extraResources: [{

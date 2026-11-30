@@ -1,9 +1,34 @@
-const { app, BrowserWindow, Menu, ipcMain: electronIpcMain, dialog, nativeTheme, net, protocol, clipboard, shell, session, safeStorage, systemPreferences, Notification } = require("electron");
+const { app, BrowserWindow, Menu, ipcMain: electronIpcMain, dialog: electronDialog, nativeTheme, net, protocol, clipboard, shell, session, safeStorage, systemPreferences, Notification } = require("electron");
+const { windowIconPath, configureAppIcon, configureWindowIcon, createAppDialog } = require("./app-icons.cjs");
+const dialog = createAppDialog(app, electronDialog);
+const { installMainWindowLinks } = require("./main-window-links.cjs");
+const { createResearchAppRuntime } = require("./research-app-runtime.cjs");
+const { createSetup: createResearchAppSetup } = require("./research-app-setup.cjs");
+const { createAppAgent } = require("./research-app-agent.cjs");
+const researchAppRuntimeOptions = {
+  readSecret: (name) => environmentVault?.get(name) || "",
+  approve: async ({ app: researchApp, operation }) => {
+    const owner = BrowserWindow.getAllWindows().find((window) => workspaceForWindow(window) === researchApp.workspace) ?? BrowserWindow.getFocusedWindow();
+    if (!owner) return false;
+    const result = await dialog.showMessageBox(owner, {
+      type: "question", title: operation === "install" ? "Install Research App" : "Run Research App",
+      message: researchApp.name,
+      detail: `${researchApp.directory}\n\n${researchApp.runtime.kind}: ${researchApp.runtime.entry}\n\n${researchApp.environment.length ? `Requested Environment keys: ${researchApp.environment.join(", ")}. These values will be passed to the App process when it starts.` : "No Environment keys requested."}\n\nLocal App code runs with your user permissions; it is not an OS sandbox. The embedded page has no access to the Archimedes host bridge. Only approve code you have reviewed. Installing does not start it automatically.`,
+      buttons: ["Cancel", operation === "install" ? "Install" : "Run"], defaultId: 0, cancelId: 0,
+    });
+    return result.response === 1;
+  },
+  changed: (workspace) => {
+    for (const window of BrowserWindow.getAllWindows()) if (!window.isDestroyed()) window.webContents.send("research-apps:changed", { workspace });
+  },
+};
+const researchAppRuntime = createResearchAppRuntime(researchAppRuntimeOptions);
+let researchAppDelivery;
+const { spawn } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
 const os = require("node:os");
 const fs = require("node:fs");
 const path = require("node:path");
-const { windowIconPath, configureAppIcon, configureWindowIcon } = require("./app-icons.cjs");
 const { pathToFileURL } = require("node:url");
 const pty = require("node-pty");
 const agent = require("./agent.cjs");
@@ -41,6 +66,7 @@ const { spawnCommand } = require("./command-runner.cjs");
 const { stopProcessTree } = require("./process-tree.cjs");
 const modelConfig = require("./model-config.cjs");
 const agentBackendConfig = require("./agent-backend-config.cjs");
+const harnessSetup = require("./harness-setup.cjs");
 const nativeAgent = require("./agent/external-backend.cjs");
 const { registerNativeAgentCommands } = require("./native-agent-commands.cjs");
 const { runWindowAgent } = require("./window-agent-run.cjs");
@@ -65,8 +91,21 @@ const webSearch = require("./web-search.cjs");
 const { createEnvironmentVault, setEnvironmentVault } = require("./environment-vault.cjs");
 let environmentVault;
 const sshServers = require("./ssh-servers.cjs");
-const { discoverDailyPapers, normalizeDailyOptions, resolveArxivFigure, searchAcademicPapers } = require("./literature.cjs");
+const { resolveArxivFigure, searchAcademicPapers } = require("./literature.cjs");
 const { createDailyFigureCache } = require("./daily-figure-cache.cjs");
+const loadDailyDiscovery = require("./daily-discovery.cjs").createDailyDiscovery({
+  discover: (options, { signal }) => require("./literature.cjs").discoverDailyPapers(options, {
+    signal,
+    fetchImpl: (url, init) => {
+      const target = new URL(url);
+      if (target.protocol === "https:" && target.hostname === "api.openalex.org") {
+        const key = environmentVault?.getForService("OPENALEX_API_KEY") || process.env.OPENALEX_API_KEY;
+        if (key) target.searchParams.set("api_key", key);
+      }
+      return net.fetch(target.toString(), init);
+    },
+  }),
+});
 const { deepSearchPapers } = require("./deep-paper-search.cjs");
 const { generateLiteratureReview, generateLiteratureOutline } = require("./literature-review.cjs");
 const { searchLiterature } = require("./literature-search.cjs");
@@ -77,6 +116,7 @@ const { searchConferencePapers } = require("./conferences.cjs");
 const skillCatalog = require("./skill-catalog.cjs");
 const speech = require("./speech.cjs");
 const store = require("./store.cjs");
+const { registerLibraryReads } = require("./ipc/library.cjs");
 const { createWorkspaceIpc, isWorkspaceDataChannel } = require("./workspace-context.cjs");
 const researchGraph = require("./research-graph/service.cjs");
 const experimentRunner = require("./research-graph/experiment-runner.cjs");
@@ -166,9 +206,9 @@ function closeWindowTerminals(senderId) {
 function stopWorkspaceWatcher(senderId) {
   const current = workspaceWatchers.get(senderId);
   if (!current) return;
+  workspaceWatchers.delete(senderId);
   if (current.timer) clearTimeout(current.timer);
   current.watcher.close();
-  workspaceWatchers.delete(senderId);
 }
 
 function setWindowWorkspace(senderId, workspace) {
@@ -245,6 +285,9 @@ function watchWorkspace(sender, workspace) {
       }, 180);
     });
     workspaceWatchers.set(sender.id, state);
+    state.watcher.on("error", () => {
+      if (workspaceWatchers.get(sender.id) === state) stopWorkspaceWatcher(sender.id);
+    });
   } catch {
     // Recursive watching is not available on every platform; manual refresh remains available.
   }
@@ -290,6 +333,10 @@ function createWindow(workspace) {
   if (process.platform !== "darwin") browserWindow.setMenuBarVisibility(false);
 
   const senderId = browserWindow.webContents.id;
+  installMainWindowLinks(browserWindow.webContents, {
+    openExternal: (url) => shell.openExternal(url),
+    onError: () => console.warn("Could not open the web link in the external browser."),
+  });
   browserWindow.webContents.on("will-attach-webview", (event, webPreferences, params) => {
     const browserTab = params.partition === WORKBENCH_BROWSER_PARTITION;
     const allowed = browserTab ? isWebPage(params.src) : isEmbeddableProjectPage(params.src);
@@ -668,6 +715,17 @@ app.whenReady().then(async () => {
   agentBackendConfig.initialize(app.getPath("userData"));
   environmentVault = createEnvironmentVault({ directory: app.getPath("userData"), safeStorage });
   setEnvironmentVault(environmentVault);
+  const slidesEnvironment = require("./paper-slides-environment.cjs").initialize({
+    root: path.join(app.getPath("userData"), "paper-slides-runtime"), fetchImpl: (...args) => net.fetch(...args),
+    changed: state => { for (const window of BrowserWindow.getAllWindows()) if (!window.isDestroyed()) window.webContents.send("paper-to-slides:environment-changed", slidesStatus(state)); },
+  });
+  function slidesStatus(state) {
+    let codex = false, claude = false;
+    try { codex = require("./agent/codex-client.cjs").executableCandidates(agentBackendConfig.get().profiles.codex.binary || "codex").length > 0; } catch {}
+    try { claude = Boolean(require("./agent/native-process.cjs").nativeExecutable("claude", agentBackendConfig.get().profiles.claude.binary || "claude")); } catch {}
+    return { ...state, mineruConfigured: Boolean(environmentVault.get("MINERU_API_TOKEN") || process.env.MINERU_API_TOKEN), harnesses: { codex, claude } };
+  }
+  app.on("before-quit", () => slidesEnvironment.cancel());
   literatureHistory = createLiteratureHistory(app.getPath("userData"));
   webSearch.initializeWebSearch(app.getPath("userData"), environmentVault);
   // Passwords and reproduction tokens share one OS keychain-backed codec; both
@@ -685,7 +743,7 @@ app.whenReady().then(async () => {
   journeySnapshots.initialize(app.getPath("userData"));
   workbenchSettings.initialize(app.getPath("userData"));
   workbenchNotes.initialize(app.getPath("userData"));
-  extensionMarketplace.initialize(app.getPath("userData"));
+  extensionMarketplace.initialize(app.getPath("userData"), safeStorage);
   sidebarPlugins.initialize(app.getPath("userData"));
   sidebarSettings.initialize(app.getPath("userData"));
   news.initialize(app.getPath("userData"));
@@ -884,6 +942,117 @@ app.whenReady().then(async () => {
     uiPlugins: sidebarPlugins.listPlugins(),
   }));
   ipcMain.handle("plugins:list", () => sidebarPlugins.listPlugins());
+  const researchAppWorkspace = (event, input) => {
+    const root = workspaceForWindow(BrowserWindow.fromWebContents(event.sender));
+    if (!root || !input?.workspace || fs.realpathSync(input.workspace) !== fs.realpathSync(root)) throw new Error("Research App access requires the active workspace.");
+    return fs.realpathSync(root);
+  };
+  const researchAppSetup = createResearchAppSetup({ approve: async ({ app: researchApp, packages }) => {
+    const owner = BrowserWindow.getAllWindows().find((window) => workspaceForWindow(window) === researchApp.workspace);
+    if (!owner) return false;
+    const result = await dialog.showMessageBox(owner, {
+      type: "question", title: "Set up App dependencies", message: researchApp.name,
+      detail: `Create a Python environment in ${researchApp.directory}/.venv and download these packages from PyPI:\n\n${packages.join("\n") || "No additional packages"}\n\nPackages and their transitive dependencies can execute code during installation.`,
+      buttons: ["Cancel", "Set up"], defaultId: 0, cancelId: 0,
+    });
+    return result.response === 1;
+  } });
+  ipcMain.handle("research-apps:setup", (event, input = {}) => {
+    const workspace = researchAppWorkspace(event, input);
+    return appDeletion.run(workspace, input.id, () => researchAppSetup.setup(workspace, input.id));
+  });
+  const appAgentOptions = {
+    runtime: researchAppRuntime, getConfig: () => agentBackendConfig.get(), runNative: nativeAgent.runNative,
+    approve: async ({ app: researchApp, backend, prompt }) => {
+      const owner = BrowserWindow.getAllWindows().find(window => workspaceForWindow(window) === researchApp.workspace);
+      if (!owner) return false;
+      const result = await dialog.showMessageBox(owner, { type: "question", title: "Research App Agent request", message: `${researchApp.name} requests ${backend}`,
+        detail: `Prompt:\n${prompt}\n\nApp skills: ${researchApp.skills.join(", ") || "none"}. This sends the prompt and any Agent-selected context to the selected provider. Tool operations may require separate approval.`, buttons: ["Cancel", "Run Agent"], defaultId: 0, cancelId: 0 });
+      return result.response === 1;
+    },
+    approveTool: async ({ app: researchApp, backend, request }) => {
+      const owner = BrowserWindow.getAllWindows().find(window => workspaceForWindow(window) === researchApp.workspace);
+      if (!owner || request.signal?.aborted) return false;
+      const { signal, ...details } = request;
+      const fullRequest = JSON.stringify(details);
+      if (fullRequest.length > 50000) return false;
+      const result = await dialog.showMessageBox(owner, { type: "question", title: "Agent tool approval", message: `${researchApp.name} · ${backend}`,
+        detail: fullRequest,
+        buttons: ["Deny", "Allow once"], defaultId: 0, cancelId: 0 });
+      return result.response === 1 && !signal?.aborted;
+    },
+  };
+  const appAgent = createAppAgent(appAgentOptions);
+  const appFrontend = require("./research-app-frontend.cjs").createFrontend({ approve: async ({ app: researchApp, packages }) => {
+    const owner = BrowserWindow.getAllWindows().find(window => workspaceForWindow(window) === researchApp.workspace);
+    if (!owner) return false;
+    const result = await dialog.showMessageBox(owner, { type: "question", title: "Build Research App", message: researchApp.name,
+      detail: `Install locked frontend packages from npm (installation scripts disabled), then run TypeScript and Vite on local App code.\n\n${Object.entries(packages).map(([name, version]) => `${name}@${version}`).join("\n")}\n\n${researchApp.directory}\n\nBuild configuration executes with your user permissions. Environment vault keys are not provided to build tools.`, buttons: ["Cancel", "Build"], defaultId: 0, cancelId: 0 });
+    return result.response === 1;
+  } });
+  const appDelivery = require("./research-app-delivery.cjs").createDelivery({
+    setup: researchAppSetup.setup, build: appFrontend.build, approve: researchAppRuntimeOptions.approve,
+    readSecret: researchAppRuntimeOptions.readSecret, changed: researchAppRuntimeOptions.changed,
+    stop: researchAppRuntime.stop,
+    browser: async options => {
+      const owner = BrowserWindow.getAllWindows().find(window => workspaceForWindow(window) === options.originalApp.workspace);
+      const keys = require("../shared/research-app-context.json").tokens;
+      const visual = owner ? await owner.webContents.executeJavaScript(`({ theme: document.documentElement.dataset.theme === "paper" ? "paper" : "charcoal", tokens: Object.fromEntries(${JSON.stringify(keys)}.map(key => [key,getComputedStyle(document.documentElement).getPropertyValue(key).trim()])) })`) : { theme: "paper", tokens: {} };
+      const scopedAgent = createAppAgent({ ...appAgentOptions, runtime: options.runtime,
+        approve: request => appAgentOptions.approve({ ...request, app: options.originalApp }),
+        approveTool: request => appAgentOptions.approveTool({ ...request, app: options.originalApp }),
+      });
+      return require("./research-app-browser-check.cjs").checkBrowser({ ...options, ...visual,
+        runAgent: input => scopedAgent.run(options.app.workspace, options.app.id, input),
+      });
+    },
+    repair: require("./research-app-repair.cjs").createAppRepair({ getConfig: () => agentBackendConfig.get(),
+      approve: appAgentOptions.approve, approveTool: appAgentOptions.approveTool, runNative: nativeAgent.runNative,
+    }),
+  });
+  researchAppDelivery = appDelivery;
+  const appDeletion = require("./research-app-delete.cjs").createAppDeletion({
+    runtime: researchAppRuntime, trash: directory => shell.trashItem(directory), changed: researchAppRuntimeOptions.changed,
+    approve: async researchApp => {
+      const owner = BrowserWindow.getAllWindows().find(window => workspaceForWindow(window) === researchApp.root);
+      if (!owner) return false;
+      const zh = researchApp.language === "zh";
+      const answer = await dialog.showMessageBox(owner, {
+        icon: windowIconPath(process.platform, app.isPackaged ? process.resourcesPath : undefined),
+        type: "question", title: zh ? "删除科研应用" : "Delete Research App", message: zh ? `将 ${researchApp.name} 移入废纸篓？` : `Move ${researchApp.name} to Trash?`,
+        detail: `${researchApp.directory}\n\n${zh ? "这会停止应用，并将其从已创建应用和侧栏移除。代码、本地数据、依赖和验收历史会一起放入恢复包并移入废纸篓。应用外的文件和共享 Environment 密钥会保留。恢复说明包含在恢复包中。" : "This stops the App and removes it from Created Research Apps and the sidebar. Its code, local data, dependencies and validation history move to Trash together in a recovery bundle. Files outside this App and shared Environment keys are kept. Restore instructions are included in the bundle."}`,
+        buttons: zh ? ["取消", "移入废纸篓"] : ["Cancel", "Move to Trash"], defaultId: 0, cancelId: 0, noLink: true,
+      });
+      return answer.response === 1;
+    },
+  });
+  ipcMain.handle("research-apps:delete", (event, input = {}) => appDeletion.deleteApp(researchAppWorkspace(event, input), input.id, { language: input.language === "zh" ? "zh" : "en" }));
+  ipcMain.handle("research-apps:validate", (event, input = {}) => {
+    if (input.backend !== undefined && !["codex", "claude", "opencode"].includes(input.backend)) throw new Error("Unsupported repair backend.");
+    const workspace = researchAppWorkspace(event, input);
+    return appDeletion.run(workspace, input.id, () => runWindowAgent({ sender: event.sender, run: ({ externalSignal }) => appDelivery.validate(workspace, input.id, { repairBackend: input.backend, signal: externalSignal }) }));
+  });
+  ipcMain.handle("research-apps:cancel-validation", (event, input = {}) => appDelivery.cancel(researchAppWorkspace(event, input), input.id));
+  ipcMain.handle("research-apps:restore", async (event, input = {}) => {
+    const workspace = researchAppWorkspace(event, input);
+    return appDeletion.run(workspace, input.id, async () => {
+      const owner = BrowserWindow.fromWebContents(event.sender);
+      const answer = await dialog.showMessageBox(owner, { type: "question", title: "Restore verified App", message: "Restore the last verified source?", detail: "The current source will be retained in a recovery folder. Local data and the Python environment are preserved.", buttons: ["Cancel", "Restore"], defaultId: 0, cancelId: 0 });
+      if (answer.response !== 1) throw new Error("App restore was cancelled.");
+      return appDelivery.restore(workspace, input.id);
+    });
+  });
+  ipcMain.handle("research-apps:agent", (event, input = {}) => {
+    const workspace = researchAppWorkspace(event, input);
+    return appDeletion.run(workspace, input.id, () => appAgent.run(workspace, input.id, input));
+  });
+  for (const operation of ["list", "status", "start", "stop", "install", "pin", "remove"]) {
+    ipcMain.handle(`research-apps:${operation}`, (event, input = {}) => {
+      const workspace = researchAppWorkspace(event, input);
+      const execute = () => researchAppRuntime[operation](workspace, input.id, input.pinned);
+      return ["list", "status"].includes(operation) ? execute() : appDeletion.run(workspace, input.id, execute);
+    });
+  }
   ipcMain.handle("plugins:set-enabled", (_event, input = {}) => sidebarPlugins.setEnabled(String(input?.id || ""), Boolean(input?.enabled)));
   ipcMain.handle("plugins:remove", (_event, input = {}) => sidebarPlugins.removePlugin(String(input?.id || "")));
   ipcMain.handle("sidebar:get-settings", () => sidebarSettings.getSettings());
@@ -894,6 +1063,7 @@ app.whenReady().then(async () => {
   ipcMain.handle("news:list", (_event, filters = {}) => news.list(filters));
   ipcMain.handle("news:refresh", (_event, input = {}) => news.refresh({ force: Boolean(input?.force) }));
   ipcMain.handle("news:mark-read", (_event, input = {}) => news.markRead(String(input?.id || ""), Boolean(input?.read)));
+  ipcMain.handle("news:mark-all-read", (_event, input = {}) => news.markAllRead(String(input?.source || "")));
   ipcMain.handle("news:set-saved", (_event, input = {}) => news.setSaved(String(input?.id || ""), Boolean(input?.saved)));
   ipcMain.handle("paper-review-app:get-settings", () => paperReview.getSettings());
   ipcMain.handle("paper-review-app:save-settings", (_event, patch = {}) => paperReview.saveSettings(patch));
@@ -905,6 +1075,9 @@ app.whenReady().then(async () => {
     const workspace = resolveWorkspace(input.workspace || windowWorkspaces.get(event.sender.id));
     return require("./paper-to-slides.cjs").stagePdf(workspace, input.path);
   });
+  ipcMain.handle("paper-to-slides:environment", async () => slidesStatus(await slidesEnvironment.inspect()));
+  ipcMain.handle("paper-to-slides:prepare-environment", async () => slidesStatus(await slidesEnvironment.prepare()));
+  ipcMain.handle("paper-to-slides:cancel-environment", () => slidesEnvironment.cancel());
   ipcMain.handle("paper-review-app:choose-pdf", async (event) => {
     const browserWindow = BrowserWindow.fromWebContents(event.sender);
     const options = {
@@ -1191,6 +1364,19 @@ app.whenReady().then(async () => {
   ipcMain.handle("agent-backend:get", () => agentBackendConfig.get());
   ipcMain.handle("agent-backend:save", (_event, input) => agentBackendConfig.save(input));
   ipcMain.handle("agent-backend:check", (_event, input) => agentBackendConfig.check(input));
+  const setupOwner = (event) => { if (!BrowserWindow.fromWebContents(event.sender)) throw new Error("CLI setup requires an application window."); return event.sender.id; };
+  ipcMain.handle("agent-backend:detect", (event, input) => { setupOwner(event); return harnessSetup.detect(input); });
+  ipcMain.handle("agent-backend:install-status", (event, backend) => { setupOwner(event); return harnessSetup.status(backend); });
+  ipcMain.handle("agent-backend:install-cancel", (event, backend) => harnessSetup.cancel(backend, setupOwner(event)));
+  ipcMain.handle("agent-backend:install", async (event, backend) => {
+    const owner = setupOwner(event);
+    const cancel = () => harnessSetup.cancel(backend, owner);
+    event.sender.once("destroyed", cancel);
+    event.sender.once("render-process-gone", cancel);
+    try { return await harnessSetup.install(backend, owner); }
+    finally { event.sender.removeListener("destroyed", cancel); event.sender.removeListener("render-process-gone", cancel); }
+  });
+  ipcMain.handle("agent-backend:login", (event, input) => { setupOwner(event); return harnessSetup.login(input); });
   ipcMain.handle("agent-backend:codex-models", (_event, input) => agentBackendConfig.listCodexModelCatalog(input));
   ipcMain.handle("agent-backend:opencode-models", (_event, input = {}) => agentBackendConfig.listOpenCodeModelCatalog(input, resolveWorkspace(input.workspace)));
 
@@ -1242,7 +1428,7 @@ app.whenReady().then(async () => {
 
   ipcMain.handle("web-search:save-config", (_event, input = {}) => webSearch.saveWebSearchConfig(input));
 
-  ipcMain.handle("library:list", (_event, input = {}) => store.listLibraries(input.projectId ?? null));
+  registerLibraryReads(ipcMain, store);
 
   ipcMain.handle("library:create", (_event, input) => {
     if (!input || typeof input.name !== "string" || !input.name.trim() || input.name.length > 120) {
@@ -1261,54 +1447,22 @@ app.whenReady().then(async () => {
     return store.deleteLibrary(id);
   });
 
-  ipcMain.handle("library:list-projects", () => store.listLibraryProjects());
-
-  ipcMain.handle("library:list-papers", (_event, { libraryId, query = "" }) => {
-    if (typeof libraryId !== "string" || typeof query !== "string" || query.length > 300) {
-      throw new Error("A library ID and a short search query are required.");
-    }
-    return store.listPapers(libraryId, query);
-  });
-
   ipcMain.handle("library:search-external", (_event, { query, limit }) => searchAcademicPapers(query, limit));
 
   ipcMain.handle("library:search-conferences", async (event, input = {}) => {
     if (!input || typeof input !== "object") throw new Error("Conference search options are required.");
     const workspace = resolveWorkspace(windowWorkspaces.get(event.sender.id));
     return searchConferencePapers(input, {
+      fetchImpl: (...args) => net.fetch(...args),
       scope: workspace,
       readCache: (key, age) => { return store.getDailyFeedCache(key, age); },
       writeCache: (key, value) => { return store.setDailyFeedCache(key, value); },
     });
   });
 
-  ipcMain.handle("library:discover-daily", async (_event, input = {}) => {
+  ipcMain.handle("library:discover-daily", async (event, input = {}) => {
     if (!input || typeof input !== "object") throw new Error("Daily discovery options are required.");
-    const options = normalizeDailyOptions(input);
-    const cacheKey = JSON.stringify(options);
-    const cacheTtl = 20 * 60 * 1000;
-    if (!input.forceRefresh) {
-      const cached = store.getDailyFeedCache(cacheKey, cacheTtl);
-      if (cached) return { ...cached, options, cached: true, stale: false };
-    }
-
-    try {
-      const response = await discoverDailyPapers(options);
-      const saved = store.setDailyFeedCache(cacheKey, response);
-      return { ...saved, options, cached: false, stale: false };
-    } catch (error) {
-      const stale = store.getDailyFeedCache(cacheKey);
-      if (stale) {
-        return {
-          ...stale,
-          options,
-          cached: true,
-          stale: true,
-          warning: error instanceof Error ? error.message : "Live refresh failed; showing cached papers.",
-        };
-      }
-      throw error;
-    }
+    return loadDailyDiscovery(input, store.currentStore(), event.sender.id);
   });
 
   ipcMain.handle("library:daily-figure", async (_event, { arxivId, thumbnail = false } = {}) => {
@@ -1807,7 +1961,6 @@ app.whenReady().then(async () => {
     return store.addPaper(libraryId, paper);
   });
 
-  ipcMain.handle("library:get-bibliography", (_event, { paperId }) => store.getPaperBibliography(paperId));
   ipcMain.handle("library:set-bibliography", (_event, { paperId, patch }) => store.setPaperBibliography(paperId, patch));
   ipcMain.handle("library:repair-metadata", (_event, { paperId, patch }) => store.repairLibraryPaperMetadata(paperId, patch));
 
@@ -1992,11 +2145,22 @@ app.whenReady().then(async () => {
     const clientRunId = typeof input.clientRunId === "string" && input.clientRunId ? input.clientRunId : undefined;
     const configuredBackend = agentBackendConfig.get();
     const selectedBackend = input.backend || configuredBackend.backend;
-    if (!["api", "codex", "claude", "opencode"].includes(selectedBackend)) throw new Error("Unknown Agent backend.");
+    if (!["api", "codex", "claude", "opencode", "antigravity"].includes(selectedBackend)) throw new Error("Unknown Agent backend.");
     const backend = selectedBackend === "api" ? configuredBackend : { ...configuredBackend, ...configuredBackend.profiles[selectedBackend], backend: selectedBackend };
     const externalBackend = input.origin === "research" && selectedBackend !== "api" ? backend : null;
+    let remoteServer = null;
+    if (input.remoteServerId) {
+      if (input.origin !== "research" || selectedBackend !== "codex" || !["research", "experiment-setup"].includes(mode)) throw new Error("SSH workspace is available only in Codex Research mode.");
+      if (input.researchSkill) throw new Error("Research skills are not available while an SSH workspace is selected.");
+      if (["read-only", "plan"].includes(backend.permissionMode)) throw new Error("SSH workspace needs an approval-enabled Codex permission mode.");
+      remoteServer = sshServers.listServers().find(server => server.id === input.remoteServerId);
+      if (!remoteServer) throw new Error("The selected SSH server no longer exists.");
+    }
     if (input.researchSkill != null && !["idea-spark", "paper-to-slides"].includes(input.researchSkill)) throw new Error("Unknown Research skill.");
     if (input.researchSkill === "paper-to-slides" && !["codex", "claude"].includes(selectedBackend)) throw new Error("Paper to Slides requires Codex or Claude Code.");
+    if (input.researchSkill === "paper-to-slides" && (await slidesEnvironment.inspect()).status !== "ready") throw new Error("Prepare the Paper to Slides environment before generating a presentation.");
+    if (input.researchSkill === "paper-to-slides" && !(input.mineruToken || environmentVault.get("MINERU_API_TOKEN") || process.env.MINERU_API_TOKEN)) throw new Error("Configure MINERU_API_TOKEN before starting this task.");
+    if (input.slidesTemplate != null && (input.researchSkill !== "paper-to-slides" || !["light", "dark"].includes(input.slidesTemplate))) throw new Error("Choose the Light or Dark Archimedes template.");
     if (input.researchSkill && input.origin !== "research") throw new Error("Research skills are available only in Work conversations.");
     if (input.mineruToken != null && (input.researchSkill !== "paper-to-slides" || typeof input.mineruToken !== "string" || input.mineruToken.length > 8192 || /[\r\n]/.test(input.mineruToken))) throw new Error("Invalid MinerU token.");
     const config = externalBackend ? null : modelConfig.getActiveModelConfig();
@@ -2004,10 +2168,13 @@ app.whenReady().then(async () => {
     const contextLength = externalBackend ? undefined : normalizeContextLength(config, input.contextLength);
     if (externalBackend && input.threadId && store.getResearchThread(input.threadId).kind === "paper") throw new Error("Paper chat uses the API harness in this version.");
     const dataStore = store.currentStore();
+    const appsBeforeCreate = mode === "create" ? new Map(researchAppRuntime.list(workspace).map(item => [item.id, item.delivery?.fingerprint])) : null;
     const result = await runWindowAgent({ sender: event.sender, native: Boolean(externalBackend), run: ({ externalSignal, emit }) => agent.runAgent({
       dataStore,
       externalBackend,
+      remoteServer,
       researchSkill: input.researchSkill,
+      slidesTemplate: input.slidesTemplate,
       mineruToken: input.mineruToken || undefined,
       externalSignal,
       prompt: input.prompt.trim(),
@@ -2026,6 +2193,16 @@ app.whenReady().then(async () => {
       browser: (args, signal, activeThreadId) => browserUse(event.sender, activeThreadId, args, signal),
       emit: (payload) => emit({ ...payload, ...(clientRunId ? { clientRunId } : {}) }),
     }) });
+    if (appsBeforeCreate && !event.sender.isDestroyed()) {
+      const candidates = researchAppRuntime.list(workspace).filter(item => item.status !== "invalid" && appsBeforeCreate.get(item.id) !== item.delivery?.fingerprint);
+      for (const candidate of candidates) {
+        try {
+          await runWindowAgent({ sender: event.sender, run: ({ externalSignal }) => appDelivery.validate(workspace, candidate.id, {
+            repairBackend: ["codex", "claude", "opencode"].includes(selectedBackend) ? selectedBackend : undefined, signal: externalSignal,
+          }) });
+        } catch (error) { console.warn("Research App acceptance did not complete:", String(error.message).slice(0, 500)); }
+      }
+    }
     if (input.origin === "paper" && typeof input.paperId === "string") {
       try { dataStore.setPaperChatThread(input.paperId, result.threadId, input.projectId); }
       catch (error) { return { ...result, paperChatSaveError: error.message || String(error) }; }
@@ -2233,9 +2410,13 @@ app.whenReady().then(async () => {
     if (typeof threadId !== "string" || !threadId) throw new Error("A research thread is required.");
     return store.setResearchThreadVisibility(threadId, visibility);
   });
-  ipcMain.handle("research-thread:create-snapshot", (_event, { threadId } = {}) => {
+  ipcMain.handle("research-thread:create-snapshot", (_event, { threadId, turnIds, includeSources } = {}) => {
     if (typeof threadId !== "string" || !threadId) throw new Error("A research thread is required.");
-    return store.createThreadSnapshot(threadId);
+    return store.createThreadSnapshot(threadId, { turnIds, includeSources });
+  });
+  ipcMain.handle("research-thread:snapshot-turns", (_event, { threadId } = {}) => {
+    if (typeof threadId !== "string" || !threadId) throw new Error("A research thread is required.");
+    return store.listThreadSnapshotTurns(threadId);
   });
   ipcMain.handle("research-thread:list-snapshots", (_event, { threadId } = {}) => {
     if (typeof threadId !== "string" || !threadId) throw new Error("A research thread is required.");
@@ -2684,7 +2865,16 @@ app.whenReady().then(async () => {
 });
 
 app.on("window-all-closed", () => {
+  void researchAppRuntime.shutdown();
+  void researchAppDelivery?.shutdown();
   if (process.platform !== "darwin") app.quit();
+});
+
+let researchAppsStoppedForQuit = false;
+app.on("before-quit", (event) => {
+  if (researchAppsStoppedForQuit) return;
+  event.preventDefault();
+  void Promise.allSettled([researchAppRuntime.shutdown(), researchAppDelivery?.shutdown()]).finally(() => { researchAppsStoppedForQuit = true; app.quit(); });
 });
 
 app.on("activate", () => {
@@ -2692,6 +2882,7 @@ app.on("activate", () => {
 });
 
 app.on("will-quit", () => {
+  harnessSetup.shutdown();
   closeAllNativeClients();
   closeAllTerminals();
   experimentRunner.shutdownExperimentRuns();

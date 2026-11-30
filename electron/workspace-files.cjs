@@ -1,6 +1,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { createHash } = require("node:crypto");
+const { resolveWorkspaceTarget } = require("./security/path-sandbox.cjs");
 const { diffLines } = require("diff");
 
 const IGNORED_NAMES = new Set([".archimedes", ".git", "node_modules", "dist", "build", ".next", ".DS_Store"]);
@@ -28,37 +29,7 @@ function withinWorkspace(root, target) {
 }
 
 function workspacePath(root, requested = "", { mustExist = true } = {}) {
-  const workspace = path.resolve(root);
-  const target = path.resolve(workspace, normalizeRelative(requested));
-  if (!withinWorkspace(workspace, target)) {
-    throw new Error("The requested path is outside the active workspace.");
-  }
-  const realWorkspace = fs.realpathSync(workspace);
-  if (!mustExist) {
-    // New files do not have a realpath yet. Check their nearest existing ancestor
-    // before mkdir/write, including Windows junctions and dangling links.
-    let ancestor = target;
-    while (true) {
-      try {
-        fs.lstatSync(ancestor);
-        break;
-      } catch (error) {
-        if (error.code !== "ENOENT") throw error;
-        const parent = path.dirname(ancestor);
-        if (parent === ancestor) throw error;
-        ancestor = parent;
-      }
-    }
-    if (!withinWorkspace(realWorkspace, fs.realpathSync(ancestor))) {
-      throw new Error("The requested path resolves outside the active workspace.");
-    }
-    return target;
-  }
-  const realTarget = fs.realpathSync(target);
-  if (!withinWorkspace(realWorkspace, realTarget)) {
-    throw new Error("The requested path resolves outside the active workspace.");
-  }
-  return realTarget;
+  return resolveWorkspaceTarget(root, normalizeRelative(requested), mustExist).target;
 }
 
 function relativePath(root, target) {

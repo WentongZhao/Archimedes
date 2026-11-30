@@ -26,6 +26,20 @@ type WorkbenchSettingsSnapshot = {
   layout?: WorkbenchLayoutSnapshot;
 };
 interface ResearchDeskBridge {
+    validateResearchApp: (workspace: string, id: string, backend?: string) => Promise<ResearchAppDeliveryStatus>;
+    cancelResearchAppValidation: (workspace: string, id: string) => Promise<{ cancelled: boolean }>;
+    restoreResearchApp: (workspace: string, id: string) => Promise<{ restored: boolean; fingerprint: string; recoveryPath: string }>;
+    listResearchApps: (workspace: string) => Promise<GeneratedResearchApp[]>;
+    setupResearchApp: (workspace: string, id: string) => Promise<{ installed: boolean; packages: string[] }>;
+    runResearchAppAgent: (workspace: string, id: string, input: { backend: string; prompt: string }) => Promise<string>;
+    researchAppStatus: (workspace: string, id: string) => Promise<ResearchAppRuntimeStatus>;
+    startResearchApp: (workspace: string, id: string) => Promise<ResearchAppRuntimeStatus>;
+    stopResearchApp: (workspace: string, id: string) => Promise<ResearchAppRuntimeStatus>;
+    installResearchApp: (workspace: string, id: string) => Promise<GeneratedResearchApp[]>;
+    pinResearchApp: (workspace: string, id: string, pinned: boolean) => Promise<GeneratedResearchApp[]>;
+    removeResearchApp: (workspace: string, id: string) => Promise<GeneratedResearchApp[]>;
+    deleteResearchApp: (workspace: string, id: string, language?: "en" | "zh") => Promise<{ deleted: boolean }>;
+    onResearchAppsChanged?: (callback: (event: { workspace: string }) => void) => () => void;
     platform?: string;
     getInitialWorkspace: () => Promise<string | null>;
     getLocalIdentity: () => Promise<LocalIdentity>;
@@ -161,7 +175,8 @@ interface ResearchDeskBridge {
   createComment: (input: { workspace?: string; projectId: string; resourceType: ResearchComment["resource_type"]; resourceId: string; body: string; parentId?: string | null; anchor?: Record<string, unknown> }) => Promise<ResearchComment | null>;
   resolveComment: (input: { workspace?: string; id: string; resolved?: boolean }) => Promise<ResearchComment | null>;
   deleteComment: (input: { workspace?: string; id: string }) => Promise<{ deleted: boolean }>;
-  createResearchThreadSnapshot: (threadId: string) => Promise<{ id: string; thread_id: string; project_id: string; sequence: number; created_at: string; manifest: Record<string, unknown> }>;
+  createResearchThreadSnapshot: (threadId: string, turnIds?: string[], includeSources?: boolean) => Promise<{ id: string; thread_id: string; project_id: string; sequence: number; created_at: string; manifest: Record<string, unknown> }>;
+  listResearchThreadSnapshotTurns: (threadId: string) => Promise<Array<{ id: string; user_message: string; created_at: string }>>;
   listResearchThreadSnapshots: (threadId: string) => Promise<Array<{ id: string; thread_id: string; project_id: string; owner_id: string; sequence: number; created_at: string }>>;
   getResearchThreadSnapshot: (snapshotId: string) => Promise<{ id: string; thread_id: string; project_id: string; sequence: number; created_at: string; manifest: Record<string, unknown> } | null>;
     deleteResearchThread: (id: string) => Promise<{ deleted: boolean }>;
@@ -189,6 +204,8 @@ interface ResearchDeskBridge {
     listLibraryPapers: (libraryId: string, query?: string) => Promise<LibraryPaper[]>;
     searchAcademicPapers: (query: string, limit?: number) => Promise<AcademicSearchResult[]>;
     discoverDailyPapers: (input?: DailyDiscoveryOptions) => Promise<DailyDiscoveryResponse>;
+    getCachedDailyPapers?: (input?: DailyDiscoveryOptions) => Promise<DailyDiscoveryResponse | null>;
+    getCachedConferencePapers?: (input: ConferenceSearchOptions) => Promise<ConferenceSearchResponse | null>;
     getDailyFigure?: (arxivId: string, options?: { thumbnail?: boolean }) => Promise<string>;
     listReproductions: () => Promise<Reproduction[]>;
     createReproduction: (input: ReproductionCreateInput) => Promise<Reproduction>;
@@ -270,8 +287,13 @@ interface ResearchDeskBridge {
     writeClipboardText: (text: string) => Promise<void>;
     readClipboardImage: () => Promise<ContextImage | null>;
     saveTask: (task: { prompt: string; response: string; status?: string }) => Promise<SavedTask>;
-    runAgent: (input: { prompt: string; workspace: string; paperId?: string; threadId?: string; projectId?: string; workspaceId?: string; visibility?: "project" | "private"; mode: ResearchMode; researchSkill?: "idea-spark" | "paper-to-slides"; mineruToken?: string; reasoningEffort?: ReasoningEffort; contextLength?: ContextLength; contextItems?: ContextAttachment[]; capabilities?: { write: "ask" | "deny"; command: "ask" | "deny" }; origin?: "research" | "paper"; backend?: AgentBackendConfig["backend"]; title?: string; clientRunId?: string }) => Promise<AgentRunResult>;
+    runAgent: (input: { prompt: string; workspace: string; paperId?: string; threadId?: string; projectId?: string; workspaceId?: string; visibility?: "project" | "private"; mode: ResearchMode; researchSkill?: "idea-spark" | "paper-to-slides"; slidesTemplate?: "light" | "dark"; mineruToken?: string; reasoningEffort?: ReasoningEffort; contextLength?: ContextLength; contextItems?: ContextAttachment[]; capabilities?: { write: "ask" | "deny"; command: "ask" | "deny" }; origin?: "research" | "paper"; backend?: AgentBackendConfig["backend"]; remoteServerId?: string; title?: string; clientRunId?: string }) => Promise<AgentRunResult>;
     getAgentBackendConfig: () => Promise<AgentBackendConfig>;
+    detectHarnessCli: (input: { backend: string; binary?: string }) => Promise<HarnessCliInstallation>;
+    installHarnessCli: (backend: string) => Promise<HarnessCliInstallation>;
+    getHarnessInstallStatus: (backend: string) => Promise<{ phase: string }>;
+    cancelHarnessInstall: (backend: string) => Promise<void>;
+    loginHarnessCli: (input: { backend: string; binary?: string }) => Promise<{ opened: boolean }>;
     saveAgentBackendConfig: (input: AgentBackendConfig) => Promise<AgentBackendConfig>;
     listCodexModelCatalog: (input: AgentBackendConfig) => Promise<{ models: NativeAgentModel[]; effectiveModelId?: string }>;
     listOpenCodeModelCatalog: (input: AgentBackendConfig & { workspace?: string }) => Promise<{ models: NativeAgentModel[] }>;
@@ -312,6 +334,7 @@ interface ResearchDeskBridge {
     listNews: (filters?: { source?: string; sort?: "new" | "hot"; query?: string; savedOnly?: boolean; sinceHours?: number; limit?: number }) => Promise<NewsFeedPayload>;
     refreshNews: (input?: { force?: boolean }) => Promise<{ skipped: boolean; results: Array<{ source: string; status: string; updated: number; error?: string }> }>;
     markNewsRead: (id: string, read?: boolean) => Promise<{ ok: boolean }>;
+    markAllNewsRead?: (source?: string) => Promise<{ ok: boolean }>;
     setNewsSaved: (id: string, saved: boolean) => Promise<{ ok: boolean }>;
     getPaperReviewSettings: () => Promise<PublicPaperReviewSettings>;
     savePaperReviewSettings: (patch: Partial<PublicPaperReviewSettings> & { model?: Partial<PaperReviewModelSettings> }) => Promise<PublicPaperReviewSettings>;
@@ -319,6 +342,10 @@ interface ResearchDeskBridge {
     listPaperReviewPapers: (input?: { workspace?: string; projectId?: string }) => Promise<PaperReviewPaperSummary[]>;
     choosePaperReviewPdf: () => Promise<string>;
     stagePaperToSlidesPdf: (workspace: string, path: string) => Promise<string>;
+    paperSlidesEnvironment: () => Promise<PaperSlidesEnvironment>;
+    preparePaperSlidesEnvironment: () => Promise<PaperSlidesEnvironment>;
+    cancelPaperSlidesEnvironment: () => Promise<{ cancelled: boolean }>;
+    onPaperSlidesEnvironmentChanged?: (callback: (state: PaperSlidesEnvironment) => void) => () => void;
     createPaperReviewRun: (input: PaperReviewCreateInput) => Promise<{ runId: string; document: PaperReviewDocumentSummary | null; venue: { id: string; displayName: string; version: string }; model: string }>;
     getPaperReviewRun: (runId: string) => Promise<PaperReviewRunSummary | null>;
     listPaperReviewRuns: (input?: { projectId?: string; limit?: number }) => Promise<PaperReviewRunSummary[]>;
@@ -398,6 +425,7 @@ interface ExtensionSource {
   url: string;
   query?: string;
   token?: string;
+  hasToken?: boolean;
   enabled: boolean;
   builtin?: boolean;
   count?: number;
@@ -438,6 +466,51 @@ interface ExtensionMarketplaceItem {
   updateAvailable?: boolean;
 }
 
+interface ResearchAppDeliveryStatus {
+  status: "draft" | "preparing" | "checking" | "repairing" | "ready" | "needs-configuration" | "failed";
+  error: string;
+  attempts: number;
+  verifiedAt: string | null;
+  canRestore: boolean;
+  fingerprint: string;
+  checks: { path: string; status: number; passed: boolean }[];
+}
+interface ResearchAppRuntimeStatus {
+  status: "stopped" | "starting" | "running" | "stopping" | "failed" | "invalid";
+  url: string | null;
+  error: string;
+  logs: string;
+}
+interface PaperSlidesEnvironment {
+  mineruConfigured?: boolean;
+  harnesses?: { codex: boolean; claude: boolean };
+  status: "unchecked" | "needs-setup" | "preparing" | "ready" | "failed";
+  stage: string;
+  error: string;
+  bytes?: number;
+  verifiedAt?: string;
+  components: { name: string; ready: boolean; source: "managed" | "existing" | "missing" }[];
+}
+
+interface GeneratedResearchApp extends ResearchAppRuntimeStatus {
+  id: string;
+  name: string;
+  description?: string;
+  version?: string;
+  category: import("./research-apps").ResearchAppCategory;
+  runtime?: { kind: "static" | "python-http"; entry: string };
+  environment?: string[];
+  agents?: string[];
+  skills?: string[];
+  needsSetup?: boolean;
+  frontend?: { kind: "react-vite" };
+  needsBuild?: boolean;
+  delivery?: ResearchAppDeliveryStatus;
+  workspace: string;
+  directory: string;
+  installed: boolean;
+  pinned: boolean;
+}
 interface SidebarPluginRecord {
   researchCategory?: import("./research-apps").ResearchAppCategory;
   id: string;
@@ -482,24 +555,32 @@ interface NewsItem {
   read: boolean;
 }
 
-interface NewsSourceState {
+interface NewsRssFeed { id: string; label: string; url: string }
+
+interface NewsRefreshState {
+  status: "idle" | "ok" | "error";
+  message: string;
+  lastSuccessAt: string;
+}
+
+interface NewsSourceState extends NewsRefreshState {
   id: string;
   label: string;
   total: number;
   unread: number;
-  status: "idle" | "ok" | "error";
-  message: string;
-  lastSuccessAt: string;
+  subscriptions?: Array<NewsRssFeed & NewsRefreshState>;
 }
 
 interface NewsSettings {
   version: number;
   view: "feed" | "board";
   sources: Record<string, boolean>;
-  rssFeeds: Array<{ id: string; label: string; url: string }>;
+  rssFeeds: NewsRssFeed[];
+  recommendedRssFeed: NewsRssFeed;
   reddit: { subreddits: string[]; clientId: string; clientSecret: string; configured?: boolean };
   github: { token: string; configured?: boolean };
   x: { bearerToken: string; query: string; configured?: boolean };
+  tavilyQuery: string;
   watch: string[];
   mute: string[];
   cadenceMinutes: number;
@@ -1185,6 +1266,7 @@ interface ConferenceSearchOptions {
   forceRefresh?: boolean;
 }
 interface ConferenceSearchResponse {
+  abstracts_pending?: boolean;
   papers: DailyPaper[];
   total: number;
   catalog_total: number;
@@ -1773,7 +1855,7 @@ interface ResearchComment {
 interface ResearchThread {
   id: string;
   kind?: "research" | "paper";
-  harness?: "api" | "codex" | "claude" | "opencode" | null;
+  harness?: "api" | "codex" | "claude" | "opencode" | "antigravity" | null;
   project_id: string;
   owner_id?: string | null;
   visibility?: "project" | "private";
@@ -1899,7 +1981,7 @@ interface AgentAction {
   id: string;
   task_id: string;
   kind: "write" | "command";
-  payload: { path?: string; content?: string; command?: string; cwd?: string; managedByAgent?: boolean; editPreview?: { before: string; after: string }; externalAgent?: "codex" | "claude" | "opencode"; change?: WorkspaceFileChange; changes?: WorkspaceFileChange[] };
+  payload: { path?: string; content?: string; command?: string; cwd?: string; managedByAgent?: boolean; remoteOperation?: "ssh_remote_exec" | "ssh_remote_read" | "ssh_remote_edit"; editPreview?: { before: string; after: string }; externalAgent?: "codex" | "claude" | "opencode" | "antigravity"; change?: WorkspaceFileChange; changes?: WorkspaceFileChange[] };
   status: "pending" | "approved" | "rejected";
   created_at: string;
   resolved_at: string | null;
@@ -1911,9 +1993,11 @@ interface AgentBackendProfile {
   effort?: string;
   permissionMode?: "read-only" | "workspace-write" | "ask" | "auto-review" | "full-access" | "accept-edits" | "plan" | "auto";
 }
+
+interface HarnessCliInstallation { installed: boolean; backend: string; binary?: string; version?: string; docsUrl: string; phase: string }
 interface AgentBackendConfig extends AgentBackendProfile {
-  backend: "api" | "codex" | "claude" | "opencode";
-  profiles?: Partial<Record<"codex" | "claude" | "opencode", AgentBackendProfile>>;
+  backend: "api" | "codex" | "claude" | "opencode" | "antigravity";
+  profiles?: Partial<Record<"codex" | "claude" | "opencode" | "antigravity", AgentBackendProfile>>;
 }
 
 interface NativeAgentModel { id: string; label: string; efforts?: string[]; defaultEffort?: string; isDefault?: boolean }

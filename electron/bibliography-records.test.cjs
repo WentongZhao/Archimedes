@@ -45,7 +45,9 @@ function fixture(t) {
 
 test("bibliography keys and explicit repairs persist through the actual preload and main handlers", async t => {
   const f = fixture(t), handlers = new Map(), main = fs.readFileSync(path.join(__dirname, "main.cjs"), "utf8"), start = main.indexOf('  ipcMain.handle("library:add-paper",'), end = main.indexOf('  ipcMain.handle("library:import-local-pdf",', start);
-  new Function("ipcMain", "store", main.slice(start, end))({ handle: (channel, callback) => handlers.set(channel, callback) }, store);
+  const ipc = { handle: (channel, callback) => handlers.set(channel, callback) };
+  require("./ipc/library.cjs").registerLibraryReads(ipc, store);
+  new Function("ipcMain", "store", main.slice(start, end))(ipc, store);
   let bridge;
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, "preload.cjs"), "utf8"), { process, require(name) { assert.equal(name, "electron"); return { contextBridge: { exposeInMainWorld: (_name, value) => { bridge = value; } }, ipcRenderer: { invoke: (channel, input) => Promise.resolve().then(() => handlers.get(channel)({}, input)) } }; } });
   const paper = await bridge.addLibraryPaper(f.libraryA.id, { title: "Bridge reference", doi: "10.1000/bridge-reference", authors: [] });
@@ -58,4 +60,41 @@ test("bibliography keys and explicit repairs persist through the actual preload 
   store.setLocalIdentity({ userId: "bibliography-viewer", displayName: "Viewer" });
   try { await assert.rejects(bridge.setPaperBibliography(paper.id, { citekey: "Forbidden" }), /editor/); await assert.rejects(bridge.repairLibraryPaperMetadata(paper.id, { title: "Forbidden" }), /editor/); }
   finally { store.setLocalIdentity({ userId: "local-user", displayName: "Local user", deviceId: "local-device", deviceName: "This device" }); }
+});
+
+test("same-title references use stable canonical keys across workspaces and import order", t => {
+  const first = fixture(t), second = fixture(t);
+  const references = [
+    { title: "Editorial", authors: ["Alice Chen"], year: 2010 },
+    { title: "Editorial", authors: ["Bob Martin"], year: 2026 },
+  ];
+  function keysFor(workspace, papers) {
+    workspace.owner.openWorkspace(workspace.root);
+    return Object.fromEntries(papers.map(paper => [
+      paper.year, workspace.owner.addPaper(workspace.libraryA.id, paper).canonical_key,
+    ]));
+  }
+  const ordered = keysFor(first, references);
+  const reversed = keysFor(second, [...references].reverse());
+  assert.notEqual(ordered[2010], ordered[2026]);
+  assert.deepEqual(reversed, ordered);
+});
+
+test("reimporting the original title preserves both legacy and current canonical records after a repair", t => {
+  const f = fixture(t);
+  for (const legacy of [true, false]) {
+    const original = { title: legacy ? "Original legacy title" : "Original title", authors: ["Fei Chen"], year: 2022 };
+    const input = legacy ? { ...original, canonical_key: "title:original legacy title" } : original;
+    const paper = f.owner.addPaper(f.libraryA.id, input);
+    f.owner.updatePaper(paper.id, { notes: "Keep the reading note", reading_status: "read" });
+    f.owner.repairLibraryPaperMetadata(paper.id, { title: original.title + " (repaired)" });
+    const competitor = f.owner.addPaper(f.libraryA.id, { ...original, doi: `10.5555/distinct-${legacy ? "legacy" : "fingerprint"}` });
+    assert.notEqual(competitor.id, paper.id);
+    const reimported = f.owner.addPaper(f.libraryA.id, original);
+    assert.equal(reimported.id, paper.id);
+    assert.equal(reimported.canonical_key, paper.canonical_key);
+    assert.equal(reimported.title, original.title + " (repaired)");
+    assert.equal(reimported.notes, "Keep the reading note");
+    assert.equal(reimported.reading_status, "read");
+  }
 });
